@@ -793,6 +793,18 @@ int StatisticsObserver::resume(const rad::StepPlan& plan, int64_t* resumed, std:
         const auto identity = std::atomic_load(&cached_identity_);
         const auto next_query = e.req->query_begin >= 0 ? bounded_query(e.req->query_begin,
             e.req->query_end-e.req->query_begin,e.req->prompt.size(),options_.query_tokens) : QueryRange{};
+        if (prefix_ && identity) {
+            const bool id_match = identity->matches(*e.req);
+            const uint64_t limit = restore_limit(*e.req);
+            const bool bound = prefix_->frontier() <= limit;
+            const bool query_ok = next_query.empty() || next_query.begin >= prefix_->frontier();
+            const bool reserve_ok = fresh_reserve_error(*e.req).empty();
+            if (!(id_match && bound && query_ok && reserve_ok))
+                RAD_INFO("KVMEM_PREFIX_SKIP request=%llu frontier=%llu limit=%llu query_begin=%d identity=%d bound=%d query_ok=%d reserve_ok=%d",
+                    (unsigned long long)e.req->id,(unsigned long long)prefix_->frontier(),
+                    (unsigned long long)limit,e.req->query_begin,int(id_match),int(bound),
+                    int(query_ok),int(reserve_ok));
+        }
         if (prefix_ && identity && identity->matches(*e.req) && prefix_->frontier() <= restore_limit(*e.req) &&
             (next_query.empty() || next_query.begin >= prefix_->frontier()) && fresh_reserve_error(*e.req).empty()) {
             require(store_ && memory_ && recall_ && prefix_recall_, "incomplete retained session");
@@ -985,8 +997,17 @@ int StatisticsObserver::begin(const rad::StepPlan& plan) noexcept {
                                          max_rows_, store_config_.block_tokens))
                 pipeline_step_ = true;
         }
-        if (was_ahead && !pipeline_step_)
-            return failure("begin", std::runtime_error("observer capture required for an already issued ahead step"));
+        if (was_ahead && !pipeline_step_) {
+            /* The ahead forward has already run, so capture is no longer possible.
+             * Finishing this one step without capture is safer than aborting the
+             * whole engine; selection can still use the retained prefill feedback
+             * and current-step observations are simply absent. This is a safety
+             * net only: can_issue_ahead() reserves two verify blocks so it should
+             * not normally trigger. */
+            RAD_INFO("KVMEM_PIPE_DEGRADED request=%llu frontier=%u rows=%d ahead_step_continues_without_capture=1",
+                (unsigned long long)e.seq,frontier_,int(e.n_tokens));
+            pipeline_step_ = true;
+        }
         if (!e.is_prefill) {
             step_tokens_.clear();
             require(e.req && frontier_ >= e.req->prompt.size(), "decode token history missing");
