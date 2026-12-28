@@ -10,6 +10,7 @@
 #include "kvmem/spill_io.hpp"
 #include "mem/kv.h"
 #include <algorithm>
+#include <cstdio>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -237,8 +238,38 @@ public:
             const auto page_tokens = uint64_t(kv.plan(t.group)->block_size);
             const uint64_t restore_count = checked_bytes(plan_.restore.size(), s.descriptor.layout.block_tokens / page_tokens);
             const uint64_t tail = plan_.budget.reserve_tokens / page_tokens + (plan_.budget.reserve_tokens % page_tokens != 0);
-            const auto free = uint64_t(kv.free_blocks(t.group));
-            if (free < tail) fail(MemoryErrorCode::BudgetExceeded, "not enough free native append pages");
+            auto free = uint64_t(kv.free_blocks(t.group));
+            /* The expert slab may hold the top of the KV carve as a loan. A normal
+             * engine allocation calls grow_for()/reclaim_ to make it give the blocks
+             * back; the original KVMem transaction only checked free_blocks(). Probe
+             * with the public reserve_blocks() API (which runs that recall) and
+             * release the probe pages before doing the real reservation. */
+            if (free < tail + restore_count) {
+                const uint64_t new_blocks = plan_.next.blocks.size() > s.current.blocks.size()
+                    ? plan_.next.blocks.size() - s.current.blocks.size() : 0;
+                const uint64_t new_pages = new_blocks *
+                    (s.descriptor.layout.block_tokens / page_tokens);
+                const int64_t probe_want = int64_t(tail + restore_count + new_pages);
+                std::vector<int32_t> probe;
+                (void)kv.reserve_blocks(t.group, probe_want, &probe);
+                for (int32_t pb : probe) kv.release_block(t.group, pb);
+                free = uint64_t(kv.free_blocks(t.group));
+            }
+            if (free < tail) {
+                for (const auto& tt : s.tables) {
+                    const auto* q = kv.plan(tt.group);
+                    const uint64_t tpg = q ? uint64_t(q->block_size) : 0;
+                    const uint64_t tl = tpg ? (plan_.budget.reserve_tokens / tpg +
+                        (plan_.budget.reserve_tokens % tpg != 0)) : 0;
+                    std::fprintf(stderr,
+                        "KVMEM_APPEND_FREE group=%d page_tokens=%llu live=%lld blocks=%lld free=%llu tail=%llu reserve=%llu frontier=%llu\n",
+                        tt.group, (unsigned long long)tpg, (long long)kv.live_blocks(tt.group),
+                        (long long)tt.blocks.size(), (unsigned long long)kv.free_blocks(tt.group),
+                        (unsigned long long)tl, (unsigned long long)plan_.budget.reserve_tokens,
+                        (unsigned long long)s.current.stamp.frontier);
+                }
+                fail(MemoryErrorCode::BudgetExceeded, "not enough free native append pages");
+            }
             const auto shortage = restore_count > free - tail ? restore_count - (free - tail) : 0;
             auto& candidates = recyclable[t.group];
             // Keep the old fast path when there is already room. Under pressure

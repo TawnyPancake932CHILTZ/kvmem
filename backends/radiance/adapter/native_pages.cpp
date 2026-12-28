@@ -93,7 +93,10 @@ NativePages::NativePages(const std::vector<rad::KVGroupPlan>& plans,
 
 std::vector<CopySpan> NativePages::spans(const std::vector<rad::KVGroupPlan>& current,
                                         const std::vector<GroupPages>& pages) const {
-    if (pages.size() != groups_.size()) invalid("page bindings do not cover the native layout");
+    /* Native tables and page bindings cover every paged group (including the
+     * Qwen4 auxiliary kv_qsa_bkey group kept outside KVMem's page layout).
+     * Only managed groups take part in archive/restore copies; the auxiliary
+     * group's binding is deliberately ignored here. */
     std::map<int32_t, const GroupPages*> bindings;
     for (const auto& b : pages)
         if (!bindings.emplace(b.group, &b).second) invalid("duplicate page binding");
