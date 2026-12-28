@@ -94,7 +94,34 @@ class PrefixLease {
                 positions.erase(it);
             }
         }
-        if(!positions.empty())throw std::runtime_error("snapshot omitted native pages");
+        if(!positions.empty()) {
+            /* Native passthrough groups (Qwen4's auxiliary kv_qsa_bkey) are
+             * present in the lease's tables but not in NativeMemory's managed
+             * page snapshot. Build synthetic immutable blocks for the leftover
+             * pages directly from the same lease image; bind_capture's caller
+             * will demote them with the managed blocks. */
+            std::map<int32_t,std::vector<CopySpan>> leftovers;
+            for(const auto& kv:positions) leftovers[kv.first.first].push_back(kv.second);
+            for(auto& group:leftovers) {
+                auto& list=group.second;
+                std::sort(list.begin(),list.end(),[](const CopySpan&a,const CopySpan&b){
+                    return a.pool_offset<b.pool_offset;
+                });
+                size_t total=0;
+                for(const auto& s:list) total+=size_t(s.bytes);
+                auto origin=std::make_shared<SealedKvBlock>(total);
+                std::vector<CopySpan> block_spans;
+                size_t out=0;
+                for(const auto& s:list) {
+                    block_spans.push_back({s.group,s.pool_offset,out,s.bytes});
+                    spans.push_back({blocks.size(),out,size_t(s.record_offset),size_t(s.bytes)});
+                    out+=size_t(s.bytes);
+                }
+                blocks.push_back(std::move(origin));
+                snapshot_spans_.push_back(std::move(block_spans));
+            }
+            positions.clear();
+        }
         snapshot_=std::make_shared<KvSnapshot>(std::move(blocks),std::move(spans),size_t(image.bytes));
     }
 public:
@@ -263,6 +290,15 @@ public:
                 for (const auto& t : tables) {
                     if (kv.reserve_release_space(t.group, t.blocks.size() + kv.block_table(destination, t.group).size()) < 0)
                         throw std::runtime_error("prefix restore release bookkeeping failed");
+                    /* The expert slab may hold the top of the KV carve as a loan.
+                     * Individual reserve_block() calls below do not recall it;
+                     * reserve_blocks() runs grow_for()/reclaim_. Probe and release
+                     * so the real per-page reservations can succeed. */
+                    if (kv.free_blocks(t.group) < int64_t(t.blocks.size())) {
+                        std::vector<int32_t> probe;
+                        (void)kv.reserve_blocks(t.group, int64_t(t.blocks.size()), &probe);
+                        for (int32_t page : probe) kv.release_block(t.group, page);
+                    }
                     count += t.blocks.size();
                 }
                 reserved.reserve(count);
