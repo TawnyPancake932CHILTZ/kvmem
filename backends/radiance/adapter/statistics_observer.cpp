@@ -1011,11 +1011,12 @@ bool StatisticsObserver::can_issue_ahead() noexcept {
     if (!pipeline_enabled_ || !pipeline_step_ || !policy_) return false;
     if (pending_io() || replaying_) return false;
     /* Worst case for the step being issued ahead: this verify step accepts all
-     * its rows and the next verify block checks max_rows_. Both must remain
-     * below the pressure threshold so the ahead step's begin() can stay in the
-     * captureless path. */
+     * its rows, and the following begin() checks its own verify rows plus one
+     * more max_rows_ lookahead. Both must remain below the pressure threshold
+     * so the ahead step's begin() can stay in the captureless path; otherwise
+     * the session would have to capture a forward that was already issued. */
     const int64_t worst = int64_t(selected_visible_) + int64_t(frontier_) +
-                          int64_t(current_n_tokens_) + int64_t(max_rows_) - int64_t(selected_frontier_);
+                          int64_t(current_n_tokens_) + 2*int64_t(max_rows_) - int64_t(selected_frontier_);
     if (rolling::needs_pressure(worst, options_.budget_tokens, options_.replay_tokens,
                                 max_rows_, store_config_.block_tokens)) return false;
     return true;
