@@ -927,6 +927,7 @@ int StatisticsObserver::begin(const rad::StepPlan& plan) noexcept {
         const bool was_ahead = ahead_pending_;
         ahead_pending_ = false;
         pipeline_step_ = false;
+        stale_ahead_ = false;
         require(ranks_.size()==world_size_ && !ranks_.empty() && plan.e.size() == 1 && plan.draft_pass == 0,
                 "unsupported statistics step");
         const auto& e = plan.e[0];
@@ -984,6 +985,17 @@ int StatisticsObserver::begin(const rad::StepPlan& plan) noexcept {
         }
         prefill_collected_ = deferred_selection_ = false;
         current_n_tokens_ = uint32_t(e.n_tokens);
+        if (was_ahead && !e.is_prefill && e.req && frontier_ >= e.req->prompt.size() &&
+            size_t(frontier_ - e.req->prompt.size()) >= e.req->output.size()) {
+            /* The client aborted/finished the request after the previous commit,
+             * but its already-issued ahead verify step is promoted once more.
+             * The terminal snapshot has been taken; do not capture or advance the
+             * observer state for this orphaned step. */
+            stale_ahead_ = true;
+            RAD_INFO("KVMEM_AHEAD_STALE request=%llu frontier=%u prompt=%zu output=%zu",
+                (unsigned long long)e.seq, frontier_, e.req->prompt.size(), e.req->output.size());
+            return RAD_OK;
+        }
         if (!e.is_prefill && pipeline_enabled_ && options_.budget_tokens &&
             policy_ && e.req && !pending_io() && !replaying_) {
             /* Fast path: this decode step and the next one stay below the
@@ -1163,6 +1175,10 @@ int StatisticsObserver::collect(const rad::StepPlan& plan, const rad::Scheduler:
     try {
         require(plan.e.size() == 1 && result.n_seq == 1 && plan.e[0].seq == active_request_,
                 "statistics collection identity mismatch");
+        if (stale_ahead_) {
+            stale_ahead_ = false;
+            return RAD_OK;
+        }
         if (plan.e[0].is_prefill && prefill_collected_) {
             // The native drafter may reserve ALL paged groups beyond the trunk
             // frontier, even when a mid-prefill step proposes no token. A zero-

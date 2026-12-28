@@ -224,6 +224,7 @@ private:
     bool pipeline_enabled_ = false;
     bool pipeline_step_ = false;   // this decode step runs without host capture
     bool ahead_pending_ = false;   // next begin() follows an issue_ahead forward
+    bool stale_ahead_ = false;     // orphaned ahead step after client abort/finish
     uint32_t current_n_tokens_ = 0; // verify rows of the step in flight
     bool replaying_ = false, replay_done_ = false;
     uint32_t replay_start_ = 0;
