@@ -147,6 +147,15 @@ class BatchedStatisticsObserver final : public rad::StepObserver {
     }
 public:
     bool early_collect() const noexcept override { return early_statistics_collection(); }
+    bool observer_pipeline() const noexcept override {
+        return slots_.size()==1 && slots_[0].observer && slots_[0].observer->observer_pipeline();
+    }
+    bool can_issue_ahead() noexcept override {
+        return slots_.size()==1 && slots_[0].observer && slots_[0].observer->can_issue_ahead();
+    }
+    void mark_ahead() noexcept override {
+        if (slots_.size()==1 && slots_[0].observer) slots_[0].observer->mark_ahead();
+    }
     explicit BatchedStatisticsObserver(SelectionOptions options={}) : options_(options) {}
     bool holds_sequence(uint64_t request) const noexcept override {
         for(const auto& slot:slots_)if(slot.request==request)return slot.observer->pending_io();

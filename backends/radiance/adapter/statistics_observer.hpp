@@ -65,6 +65,9 @@ public:
     bool split_sampling(const rad::StepPlan& plan) const noexcept override {
         return plan.e.size() == 1 && plan.e[0].is_prefill;
     }
+    bool observer_pipeline() const noexcept override { return pipeline_enabled_; }
+    bool can_issue_ahead() noexcept override;
+    void mark_ahead() noexcept override { ahead_pending_ = true; }
     std::string validate_request(const rad::Request&) const override;
     int after_forward(const rad::StepPlan&, int64_t*) noexcept override;
     int collect(const rad::StepPlan&, const rad::Scheduler::StepResult&) noexcept override;
@@ -218,6 +221,10 @@ private:
     bool defer_prefill_storage_ = false;
     uint32_t block_drafter_window_ = 0;
     bool prefill_collected_ = false, deferred_selection_ = false;
+    bool pipeline_enabled_ = false;
+    bool pipeline_step_ = false;   // this decode step runs without host capture
+    bool ahead_pending_ = false;   // next begin() follows an issue_ahead forward
+    uint32_t current_n_tokens_ = 0; // verify rows of the step in flight
     bool replaying_ = false, replay_done_ = false;
     uint32_t replay_start_ = 0;
     uint64_t content_version_ = 0;

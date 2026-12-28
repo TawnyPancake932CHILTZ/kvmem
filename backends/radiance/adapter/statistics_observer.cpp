@@ -73,6 +73,8 @@ int StatisticsObserver::pool_token_limit(const rad::Config& cfg, const rad::Prog
 }
 int StatisticsObserver::configure(const rad::Config& cfg, rad::CtxDesc& desc) noexcept {
     try {
+        pipeline_enabled_ = options_.budget_tokens > 0 &&
+            std::getenv("RAD_KVMEM_PIPE") && std::getenv("RAD_KVMEM_PIPE")[0] == '1';
         require(options_.cache_min_tokens<=INT32_MAX && (!options_.cache_min_tokens || options_.budget_tokens),
             "cache minimum requires a positive KVMem budget and must fit 2147483647");
         require(desc.program && (cfg.tp==1 || cfg.tp==2) && desc.world_size==cfg.tp &&
@@ -910,12 +912,24 @@ void StatisticsObserver::begin_attention(const rad::StepEntry& entry) {
 int StatisticsObserver::begin(const rad::StepPlan& plan) noexcept {
     SchedulerDeviceReturn device_return{device_};
     try {
+        const bool was_ahead = ahead_pending_;
+        ahead_pending_ = false;
+        pipeline_step_ = false;
         require(ranks_.size()==world_size_ && !ranks_.empty() && plan.e.size() == 1 && plan.draft_pass == 0,
                 "unsupported statistics step");
         const auto& e = plan.e[0];
-        require(!e.dev && e.seq && e.ctx_len >= 0 && e.n_tokens > 0 &&
-                e.n_spec >= 0 && e.n_spec < e.n_tokens && (!e.is_prefill || e.n_spec == 0),
-                "statistics step requires exact host positions and a valid verify prefix");
+        if (was_ahead) {
+            /* An issue-ahead verify step carries e.dev=true and ctx_len is an
+             * upper bound chosen before the prior step committed; its capture
+             * is deliberately inactive. Only the verify geometry is exact. */
+            require(e.seq && !e.is_prefill && e.n_tokens > 0 &&
+                    e.n_spec >= 0 && e.n_spec < e.n_tokens,
+                    "statistics step requires a valid ahead verify prefix");
+        } else {
+            require(!e.dev && e.seq && e.ctx_len >= 0 && e.n_tokens > 0 &&
+                    e.n_spec >= 0 && e.n_spec < e.n_tokens && (!e.is_prefill || e.n_spec == 0),
+                    "statistics step requires exact host positions and a valid verify prefix");
+        }
         if (!store_) {
             require(e.ctx_len == 0 && next_incarnation_ != 0, "new statistics session must start at position zero");
             session_ = {e.seq, next_incarnation_++};cache_group_=cache_->allocate_group();
@@ -939,7 +953,8 @@ int StatisticsObserver::begin(const rad::StepPlan& plan) noexcept {
                 policy_ = std::make_unique<KvMemStore>(config);
             }
         }
-        require(active_request_ == e.seq && uint32_t(e.ctx_len) == frontier_, "statistics session/frontier diverged");
+        if (was_ahead) require(active_request_ == e.seq, "statistics session/frontier diverged");
+        else require(active_request_ == e.seq && uint32_t(e.ctx_len) == frontier_, "statistics session/frontier diverged");
         require(frontier_ <= max_position_ && uint32_t(e.n_tokens) <= max_position_ - frontier_,
                 "statistics step exceeds context limit");
         if (policy_ && !checkpoint_ && !replay_done_ && query_begin_ >= 0 &&
@@ -956,12 +971,54 @@ int StatisticsObserver::begin(const rad::StepPlan& plan) noexcept {
                 (unsigned long long)session_.id, replay_start_, checkpoint_->bytes());
         }
         prefill_collected_ = deferred_selection_ = false;
-        for(auto& rank:ranks_)rank->capture->begin(session_, frontier_, uint32_t(e.n_tokens),
-            query_begin_ < 0 || query_frozen_ ? UINT32_MAX : uint32_t(query_begin_),
-            query_end_ < 0 || query_frozen_ ? UINT32_MAX : uint32_t(query_end_));
-        if (options_.budget_tokens) begin_attention(e);
+        current_n_tokens_ = uint32_t(e.n_tokens);
+        if (!e.is_prefill && pipeline_enabled_ && options_.budget_tokens &&
+            policy_ && e.req && !pending_io() && !replaying_) {
+            /* Fast path: this decode step and the next one stay below the
+             * pressure threshold, so no attention-feedback capture or mean-K
+             * store is needed yet. The engine may issue ahead while headroom
+             * remains; as the session approaches the budget it falls back to
+             * the normal capturing path. */
+            const int64_t future = int64_t(selected_visible_) + int64_t(frontier_) +
+                                   int64_t(e.n_tokens) + int64_t(max_rows_) - int64_t(selected_frontier_);
+            if (!rolling::needs_pressure(future, options_.budget_tokens, options_.replay_tokens,
+                                         max_rows_, store_config_.block_tokens))
+                pipeline_step_ = true;
+        }
+        if (was_ahead && !pipeline_step_)
+            return failure("begin", std::runtime_error("observer capture required for an already issued ahead step"));
+        if (!e.is_prefill) {
+            step_tokens_.clear();
+            require(e.req && frontier_ >= e.req->prompt.size(), "decode token history missing");
+            const auto output_index = frontier_ - e.req->prompt.size();
+            require(output_index < e.req->output.size(), "target has not consumed the emitted tail");
+            step_tokens_.push_back(e.req->output[output_index]);
+            require(!e.n_spec || (e.draft && e.n_draft >= e.n_spec), "verify proposal tokens missing");
+            for (int i = 0; i < e.n_spec; ++i) step_tokens_.push_back(e.draft[i]);
+            sample_rows_ = accepted_output_samples(recall_->output(), step_tokens_.data(), e.n_tokens,
+                                                  e.req->sp.reasoning.open, e.req->sp.reasoning.close).rows;
+        }
+        if (!pipeline_step_) {
+            for(auto& rank:ranks_)rank->capture->begin(session_, frontier_, uint32_t(e.n_tokens),
+                query_begin_ < 0 || query_frozen_ ? UINT32_MAX : uint32_t(query_begin_),
+                query_end_ < 0 || query_frozen_ ? UINT32_MAX : uint32_t(query_end_));
+            if (options_.budget_tokens) begin_attention(e);
+        }
         return RAD_OK;
     } catch (const std::exception& e) { return failure("begin", e); }
+}
+bool StatisticsObserver::can_issue_ahead() noexcept {
+    if (!pipeline_enabled_ || !pipeline_step_ || !policy_) return false;
+    if (pending_io() || replaying_) return false;
+    /* Worst case for the step being issued ahead: this verify step accepts all
+     * its rows and the next verify block checks max_rows_. Both must remain
+     * below the pressure threshold so the ahead step's begin() can stay in the
+     * captureless path. */
+    const int64_t worst = int64_t(selected_visible_) + int64_t(frontier_) +
+                          int64_t(current_n_tokens_) + int64_t(max_rows_) - int64_t(selected_frontier_);
+    if (rolling::needs_pressure(worst, options_.budget_tokens, options_.replay_tokens,
+                                max_rows_, store_config_.block_tokens)) return false;
+    return true;
 }
 std::string StatisticsObserver::fresh_reserve_error(const rad::Request& request) const {
     if (!options_.budget_tokens) return {};
@@ -1097,52 +1154,50 @@ int StatisticsObserver::collect(const rad::StepPlan& plan, const rad::Scheduler:
             }
             return RAD_OK;
         }
-        for(auto& rank:ranks_)rank->capture->seal();
-        static const bool wait_trace = std::getenv("KVMEM_CAPTURE_WAIT_TRACE") != nullptr;
-        const auto wait_start = std::chrono::steady_clock::now();
-        unsigned sleeps = 0;
-        const auto deadline = wait_start + std::chrono::seconds(30);
-        while (true) {
-            bool complete=true;
-            for(auto& rank:ranks_) {
-                const auto state=rank->capture->poll();
-                require(state.status!=TransferStatus::Failed,"GPU statistics transfer failed");
-                complete=complete && state.status==TransferStatus::Complete;
-            }
-            if(complete)break;
-            require(std::chrono::steady_clock::now() < deadline, "GPU statistics transfer timed out");
-            std::this_thread::sleep_for(std::chrono::microseconds(100));
-            ++sleeps;
-        }
-        if (wait_trace) std::fprintf(stderr, "KVMEM_CAPTURE_WAIT prefill=%d rows=%lld sleeps=%u wait_us=%.3f\n",
-            int(plan.e[0].is_prefill), (long long)plan.e[0].n_tokens, sleeps,
-            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now()-wait_start).count());
         const auto& entry = plan.e[0];
         const int accepted = result.n_accepted ? result.n_accepted[0] : 0;
         require(entry.is_prefill || (accepted >= 0 && accepted <= entry.n_spec), "invalid draft acceptance");
         const uint32_t rows = entry.is_prefill ? uint32_t(entry.n_tokens) : uint32_t(1 + accepted);
-        // A verified trunk prefix is the only new history. Rejected proposals
-        // never enter mean-K or the archive. Native scheduler rollback is
-        // idempotent and will observe the same accepted frontier at commit.
-        // The native block drafter may reserve a full verify block ahead of
-        // the next trunk step. A final PREFILL chunk can be shorter than that
-        // block too; allocated lookahead is not evaluated/accepted history.
-        std::vector<AcceptedStatistics> shards;
-        for(auto& rank:ranks_)shards.push_back(rank->capture->take(session_, rows,
-            query_begin_ < 0 || query_frozen_ ? UINT32_MAX : uint32_t(query_begin_),
-            query_end_ < 0 || query_frozen_ ? UINT32_MAX : uint32_t(query_end_)));
-        auto frame=move_single_rank_statistics() ? merge_rank_statistics(std::move(shards)) : merge_rank_statistics(shards);
-        require(frame.layers.size()==store_config_.n_layer &&
-                frame.key_width==store_config_.n_embd_k && frame.query_width==query_heads_*head_dim_,
-            "assembled rank head geometry changed");
-        for(size_t l=0;l<frame.keys.size();++l)
-            store_->write_layer_mean_k(frame.first,frame.rows,uint32_t(l),frame.keys[l].data());
-        // seal() proved layer coverage even for accepted rows outside the Query.
-        for (auto& count : query_rows_) count += rows;
-        const auto& query = frame.query;
-        for (size_t i = 0; i < query.token_counts.size(); ++i) {
-            query_counts_[i] += query.token_counts[i];
-            query_tokens_[i].insert(query_tokens_[i].end(),query.tokens[i].begin(),query.tokens[i].end());
+        if (!pipeline_step_) {
+            for(auto& rank:ranks_)rank->capture->seal();
+            static const bool wait_trace = std::getenv("KVMEM_CAPTURE_WAIT_TRACE") != nullptr;
+            const auto wait_start = std::chrono::steady_clock::now();
+            unsigned sleeps = 0;
+            const auto deadline = wait_start + std::chrono::seconds(30);
+            while (true) {
+                bool complete=true;
+                for(auto& rank:ranks_) {
+                    const auto state=rank->capture->poll();
+                    require(state.status!=TransferStatus::Failed,"GPU statistics transfer failed");
+                    complete=complete && state.status==TransferStatus::Complete;
+                }
+                if(complete)break;
+                require(std::chrono::steady_clock::now() < deadline, "GPU statistics transfer timed out");
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+                ++sleeps;
+            }
+            if (wait_trace) std::fprintf(stderr, "KVMEM_CAPTURE_WAIT prefill=%d rows=%lld sleeps=%u wait_us=%.3f\n",
+                int(plan.e[0].is_prefill), (long long)plan.e[0].n_tokens, sleeps,
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now()-wait_start).count());
+            // A verified trunk prefix is the only new history. Rejected proposals
+            // never enter mean-K or the archive.
+            std::vector<AcceptedStatistics> shards;
+            for(auto& rank:ranks_)shards.push_back(rank->capture->take(session_, rows,
+                query_begin_ < 0 || query_frozen_ ? UINT32_MAX : uint32_t(query_begin_),
+                query_end_ < 0 || query_frozen_ ? UINT32_MAX : uint32_t(query_end_)));
+            auto frame=move_single_rank_statistics() ? merge_rank_statistics(std::move(shards)) : merge_rank_statistics(shards);
+            require(frame.layers.size()==store_config_.n_layer &&
+                    frame.key_width==store_config_.n_embd_k && frame.query_width==query_heads_*head_dim_,
+                "assembled rank head geometry changed");
+            for(size_t l=0;l<frame.keys.size();++l)
+                store_->write_layer_mean_k(frame.first,frame.rows,uint32_t(l),frame.keys[l].data());
+            // seal() proved layer coverage even for accepted rows outside the Query.
+            for (auto& count : query_rows_) count += rows;
+            const auto& query = frame.query;
+            for (size_t i = 0; i < query.token_counts.size(); ++i) {
+                query_counts_[i] += query.token_counts[i];
+                query_tokens_[i].insert(query_tokens_[i].end(),query.tokens[i].begin(),query.tokens[i].end());
+            }
         }
         if (options_.budget_tokens) {
             auto output = recall_->output();
@@ -1152,22 +1207,26 @@ int StatisticsObserver::collect(const rad::StepPlan& plan, const rad::Scheduler:
                     entry.req->sp.reasoning.open,entry.req->sp.reasoning.close);
                 output = plan.state; samples = plan.rows;
             }
-            std::vector<std::vector<AcceptedAttentionRow>> rank_attention;
-            std::vector<uint32_t> rank_heads;
-            for(auto& rank:ranks_) {
-                rank_attention.push_back(rank->attention->collect(rows,samples));rank_heads.push_back(rank->query_heads);
-            }
-            const auto observations=move_single_rank_statistics() ? merge_rank_attention(std::move(rank_attention),rank_heads) :
-                merge_rank_attention(rank_attention,rank_heads);
+            std::vector<AcceptedAttentionRow> observations;
             auto exposed = exposed_;
-            exposed.erase(std::remove_if(exposed.begin(),exposed.end(),[&](auto p){return p>=uint64_t(frontier_)+rows;}),exposed.end());
+            if (!pipeline_step_) {
+                std::vector<std::vector<AcceptedAttentionRow>> rank_attention;
+                std::vector<uint32_t> rank_heads;
+                for(auto& rank:ranks_) {
+                    rank_attention.push_back(rank->attention->collect(rows,samples));rank_heads.push_back(rank->query_heads);
+                }
+                observations=move_single_rank_statistics() ? merge_rank_attention(std::move(rank_attention),rank_heads) :
+                    merge_rank_attention(rank_attention,rank_heads);
+                exposed.erase(std::remove_if(exposed.begin(),exposed.end(),[&](auto p){return p>=uint64_t(frontier_)+rows;}),exposed.end());
+            } else exposed.clear();
             recall_->accept(frontier_,rows,entry.is_prefill,observations,exposed,output);
         }
         // Readback and CPU statistics may overlap draft work. No page ownership,
         // native table, checkpoint or recurrent state changes before this fence.
-        if (early_statistics_collection()) drain_ranks("drain drafter before publishing accepted KV");
+        if (!pipeline_step_ && early_statistics_collection())
+            drain_ranks("drain drafter before publishing accepted KV");
         if (!(serial_drafter_ && entry.is_prefill))
-            rollback_ranks(entry.seq,entry.ctx_len+rows,"rollback unaccepted native KV before publishing statistics");
+            rollback_ranks(entry.seq,frontier_+rows,"rollback unaccepted native KV before publishing statistics");
         frontier_ += rows;
         if (!query_frozen_ && query_begin_ >= 0 && frontier_ >= uint32_t(query_end_)) {
             for (auto n : query_counts_) require(n == uint32_t(query_end_ - query_begin_), "query span coverage incomplete");

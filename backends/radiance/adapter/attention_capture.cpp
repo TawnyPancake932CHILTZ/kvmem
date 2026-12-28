@@ -77,6 +77,8 @@ void AttentionCapture::begin(uint32_t first, const std::vector<uint32_t>& rows,
 int AttentionCapture::observe(int layer, rad_kvgroup group, int64_t hd, const RadTensor& q,
                                const RadTensor& cache, const RadBatch& batch, RadStream stream) {
     auto& s = *state_;
+    // No attention frame was armed for a pipeline fast-path decode step.
+    if (!s.active) return RAD_OK;
     const auto it = std::find_if(s.layers.begin(),s.layers.end(),[&](const auto& l){return l.layer==layer;});
     if (it==s.layers.end() || s.rows.empty()) return RAD_OK;
     const auto i = size_t(it-s.layers.begin());

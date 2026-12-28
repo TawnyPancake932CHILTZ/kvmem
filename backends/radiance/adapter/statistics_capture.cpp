@@ -118,6 +118,9 @@ int StatisticsCapture::observe(void* opaque, int layer, rad_kvgroup group, int64
     if (!opaque) return RAD_E_INVAL;
     auto& s = *static_cast<StatisticsCapture*>(opaque)->state_;
     try {
+        // A pipeline fast-path decode step deliberately does not begin a
+        // capture frame; its forward still invokes the observation hook.
+        if (!s.active) return RAD_OK;
         if (!s.active || s.sealed || s.failed || !stream || batch.n_seq != 1 ||
             batch.draft_pass != 0 || batch.n_tok != s.rows || !batch.positions)
             bad("statistics frame cannot accept this batch");
