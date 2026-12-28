@@ -132,7 +132,13 @@ class BatchedStatisticsObserver final : public rad::StepObserver {
                 const auto callback=attention ? capture.attention : capture.keys;
                 if (callback) {
                     const int status=callback(capture.data,layer,group,dim,qs,ks,view.batch,stream);
-                    if (status<0) return status;
+                    if (status<0) {
+                        RAD_ERR("KVMEM_OBS_REJECT attention=%d layer=%d group=%d dim=%lld status=%d n_tok=%lld n_seq=%lld draft=%d frames=%zu",
+                                attention ? 1 : 0, layer, (int)group, (long long)dim, status,
+                                (long long)view.batch.n_tok, (long long)view.batch.n_seq,
+                                view.batch.draft_pass, frames_.size());
+                        return status;
+                    }
                 }
                 end+=count;
             }
@@ -332,15 +338,23 @@ public:
     }
     int begin(const rad::StepPlan& plan) noexcept override {
         try {
-            const int mirrored=mirror_rank_metadata();if(mirrored<0)return mirrored;
+            const int mirrored=mirror_rank_metadata();
+            if(mirrored<0){RAD_ERR("KVMem batch begin: mirror_rank_metadata=%d",mirrored);return mirrored;}
             frames_.clear();int64_t offset=0;
             for (const auto& entry:plan.e) {
-                if (entry.is_prefill && plan.e.size()!=1) return RAD_E_STATE;
+                if (entry.is_prefill && plan.e.size()!=1) {
+                    RAD_ERR("KVMem batch begin: mixed prefill plan entries=%zu",plan.e.size());
+                    return RAD_E_STATE;
+                }
                 const auto i=slot_for(entry.seq,true);
                 frames_.push_back({i,offset,single(plan,entry)});offset+=entry.n_tokens;
-                const auto status=slots_[i].observer->begin(frames_.back().plan);if(status<0)return status;
+                const auto status=slots_[i].observer->begin(frames_.back().plan);
+                if(status<0){RAD_ERR("KVMem batch begin: slice begin failed status=%d seq=%llu",status,(unsigned long long)entry.seq);return status;}
             }
-            if (offset!=plan.n_tok) return RAD_E_STATE;
+            if (offset!=plan.n_tok) {
+                RAD_ERR("KVMem batch begin: offset=%lld plan.n_tok=%lld entries=%zu",(long long)offset,(long long)plan.n_tok,plan.e.size());
+                return RAD_E_STATE;
+            }
             if (plan.e.size()>peak_batch_) {
                 peak_batch_=plan.e.size();RAD_INFO("KVMEM_BATCH_ACTIVE sequences=%zu tokens=%lld",peak_batch_,(long long)offset);
             }

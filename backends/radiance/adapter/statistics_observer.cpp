@@ -122,6 +122,19 @@ int StatisticsObserver::configure(const rad::Config& cfg, rad::CtxDesc& desc) no
             const auto hd = positive(p.meta.head_dim);
             const auto packing = cfg.kv_cache_dtype == "fp8_v4" ? KvPacking::Fp8V4 :
                                  cfg.kv_cache_dtype == "k6_v4" ? KvPacking::K6V4 : KvPacking::Plain;
+            RAD_INFO("KVMEM_LAYOUT group=%zu kind=%d window=%lld n_head_kv=%lld group_head_dim=%lld meta_head_dim=%lld layers=%zu group_dtype=%d kv=%s packing=%d",
+                     group, (int)g.decl.kind, (long long)g.decl.window, (long long)g.decl.n_head_kv,
+                     (long long)g.decl.head_dim, (long long)p.meta.head_dim, g.layers.size(),
+                     (int)g.decl.dtype, cfg.kv_cache_dtype.c_str(), (int)packing);
+            /* Qwen4 adds the auxiliary kv_qsa_bkey full group (head_dim 16). The
+             * current statistics/capture model has one head_dim for all FULL groups;
+             * leave this small group under the native scheduler until QSA-block
+             * paging is ported, and keep managing the main i8 history with KVMem. */
+            if (g.decl.head_dim != hd) {
+                RAD_WARN("KVMem: auxiliary FULL KV group %zu (head_dim=%lld, layers=%zu) stays native",
+                         group, (long long)g.decl.head_dim, g.layers.size());
+                continue;
+            }
             require(2 * positive(g.decl.head_dim) == kv_row_elements(hd, packing) &&
                     (packing == KvPacking::Plain || (hd == 256 && g.decl.dtype == RAD_F8E4M3)),
                     "native KV row layout differs from configured packing");

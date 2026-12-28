@@ -2,6 +2,7 @@
 #include "rad_device.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 namespace kvmem::radiance {
@@ -80,13 +81,26 @@ int AttentionCapture::observe(int layer, rad_kvgroup group, int64_t hd, const Ra
     if (it==s.layers.end() || s.rows.empty()) return RAD_OK;
     const auto i = size_t(it-s.layers.begin());
     if (!s.active || s.seen[i] || stream!=s.stream || batch.n_seq!=1 || batch.draft_pass ||
-        it->group!=group || it->head_dim!=hd || s.rows.back()>=batch.n_tok || q.shape[0]!=batch.n_tok)
+        it->group!=group || it->head_dim!=hd || s.rows.back()>=batch.n_tok || q.shape[0]!=batch.n_tok) {
+        std::fprintf(stderr, "KVMEM_ATTN_REJECT active=%d seen=%d stream_same=%d n_seq=%lld draft=%d group=%d/%d hd=%lld/%lld lastrow=%u n_tok=%lld q0=%lld active_plan=%d\n",
+                     int(s.active), int(s.seen[i]), int(stream==s.stream), (long long)batch.n_seq,
+                     (int)batch.draft_pass, (int)it->group, (int)group, (long long)it->head_dim,
+                     (long long)hd, s.rows.empty() ? 0u : s.rows.back(), (long long)batch.n_tok,
+                     (long long)q.shape[0], int(s.active));
         return RAD_E_STATE;
+    }
     const RadKVGroupBatch* kv = nullptr;
     for (int g=0;g<batch.n_kv_groups;++g) if (batch.kv[g].group==group) kv=&batch.kv[g];
     if (!kv || !kv->block_table || kv->block_size!=cache.shape[2] ||
-        uint64_t(s.pages.back().compact)+s.pages.back().count > uint64_t(kv->block_table_pitch)*kv->block_size)
+        uint64_t(s.pages.back().compact)+s.pages.back().count > uint64_t(kv->block_table_pitch)*kv->block_size) {
+        std::fprintf(stderr, "KVMEM_ATTN_SHAPE kv=%d table=%p kv_block=%lld cache_shape2=%lld compact=%u count=%u pitch=%lld n_kv_groups=%d layer=%d group=%d\n",
+                kv ? 1 : 0, kv ? (void*)kv->block_table : nullptr,
+                kv ? (long long)kv->block_size : -1LL, (long long)cache.shape[2],
+                s.pages.back().compact, s.pages.back().count,
+                kv ? (long long)kv->block_table_pitch : -1LL,
+                batch.n_kv_groups, layer, (int)group);
         return RAD_E_SHAPE;
+    }
     AttentionKernelArgs a{q,cache,kv->block_table,static_cast<const uint32_t*>(s.device_rows->p),
         static_cast<const AttentionPage*>(s.device_pages->p),uint32_t(s.rows.size()),uint32_t(s.pages.size()),
         it->query_heads,it->head_dim,s.first,static_cast<float*>(s.scratch->p),static_cast<float*>(s.device_masses[i]->p),it->packing};

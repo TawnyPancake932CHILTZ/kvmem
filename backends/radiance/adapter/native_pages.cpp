@@ -38,6 +38,15 @@ NativePages::NativePages(const std::vector<rad::KVGroupPlan>& plans,
     layout_.alignment = 1; // byte-preserving staging, not a kernel tensor alignment promise
     std::set<int32_t> ids;
     std::set<uint32_t> layer_ids;
+    /* Qwen4 declares the auxiliary kv_qsa_bkey full group beside the main paged
+     * history. Its 10 layers repeat the main group's layer ids but its row is
+     * head_dim 16. StatisticsObserver leaves that group native; skip it here too. */
+    int64_t main_full_head_dim = 0;
+    for (const auto& p : plans) {
+        if (!p.paged() || p.zero || p.kind == RAD_KV_WINDOW) continue;
+        if (p.index < 0 || static_cast<size_t>(p.index) >= info.size()) continue;
+        main_full_head_dim = std::max(main_full_head_dim, info[p.index].decl.head_dim);
+    }
     std::ostringstream format;
     format << "radiance-native-v1/" << encoding.size() << ':' << encoding;
     for (const auto& p : plans) {
@@ -46,6 +55,9 @@ NativePages::NativePages(const std::vector<rad::KVGroupPlan>& plans,
         if (p.index < 0 || static_cast<size_t>(p.index) >= info.size())
             invalid("Radiance group is missing its declaration");
         const auto& g = info[p.index];
+        if (p.kind == RAD_KV_FULL && main_full_head_dim > 0 &&
+            g.decl.head_dim != main_full_head_dim)
+            continue;
         if (g.zero || g.decl.kind != p.kind || p.n_layers <= 0 ||
             g.layers.size() != static_cast<size_t>(p.n_layers) ||
             p.block_size <= 0 || p.block_size != g.block_size ||

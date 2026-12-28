@@ -71,6 +71,7 @@ public:
                     }
                 } else if(admit>=0 && !terminal)data["prefill_elapsed_ms"]=double(age-admit)*1e-6;
             }
+#if 0  /* 2.9 text-only port: the vision pipeline stats are not merged yet */
             if(r.media) {
                 int64_t dec=0,pre=0,queue=0,enc=0,hits=0,misses=0,tokens=0,encoding=0,queued=0,live=0;
                 for(const auto& p:r.media->items) {
@@ -84,6 +85,7 @@ public:
                     {"encode_ms",enc/1e6},{"cache_hits",hits},{"cache_misses",misses},{"tokens",tokens},
                     {"encoding_items",encoding},{"queued_items",queued},{"encode_elapsed_ms",live/1e6}};
             }
+#endif
             requests_.update(id,data);
             if(terminal) {
                 requests_.finish(id,r.state==rad::ReqState::Finished ? "completed" :
