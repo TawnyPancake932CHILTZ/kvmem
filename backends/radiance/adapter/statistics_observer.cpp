@@ -73,8 +73,14 @@ int StatisticsObserver::pool_token_limit(const rad::Config& cfg, const rad::Prog
 }
 int StatisticsObserver::configure(const rad::Config& cfg, rad::CtxDesc& desc) noexcept {
     try {
+        const bool adaptive_window = cfg.draft_window == rad::DraftWindow::Adaptive;
+        const bool variable_verify_rows = adaptive_window || cfg.draft_min_accept > 0.0;
         pipeline_enabled_ = options_.budget_tokens > 0 &&
-            std::getenv("RAD_KVMEM_PIPE") && std::getenv("RAD_KVMEM_PIPE")[0] == '1';
+            std::getenv("RAD_KVMEM_PIPE") && std::getenv("RAD_KVMEM_PIPE")[0] == '1' &&
+            !variable_verify_rows;
+        if (adaptive_window || cfg.draft_min_accept > 0.0)
+            RAD_INFO("KVMEM_PIPE_DISABLED verify_rows=variable adaptive=%d min_accept=%.2f",
+                     int(adaptive_window), cfg.draft_min_accept);
         require(options_.cache_min_tokens<=INT32_MAX && (!options_.cache_min_tokens || options_.budget_tokens),
             "cache minimum requires a positive KVMem budget and must fit 2147483647");
         require(desc.program && (cfg.tp==1 || cfg.tp==2) && desc.world_size==cfg.tp &&
@@ -98,8 +104,8 @@ int StatisticsObserver::configure(const rad::Config& cfg, rad::CtxDesc& desc) no
         defer_prefill_storage_ = cfg.n_spec > 0;
         block_drafter_window_ = cfg.n_spec > 0 && p.drafter.kind == RAD_DRAFT_BLOCK && p.drafter.window > 0
             ? positive(p.drafter.window) : 0;
-        require(cfg.draft_window!=rad::DraftWindow::Adaptive || serial_drafter_,
-                "adaptive KVMem drafting requires an active native serial drafter");
+        require(!adaptive_window || serial_drafter_ || p.drafter.kind == RAD_DRAFT_BLOCK,
+                "adaptive KVMem drafting requires an active native serial or block drafter");
         require(!p.pooled_buf && !p.audio_encoder.modalities,
                 "KVMem supports text/image generation; pooled embeddings and audio are not supported");
         require(!p.encoder.modalities || rad::mm::decoder_available(),
